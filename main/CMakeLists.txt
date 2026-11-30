@@ -38,6 +38,7 @@ set(SOURCES "audio/audio_codec.cc"
             "system_info.cc"
             "application.cc"
             "ota.cc"
+            "momo_device_key.c"
             "boards/common/portal_settings.cc"
             "settings.cc"
             "device_state_machine.cc"
@@ -1229,6 +1230,7 @@ idf_component_register(SRCS ${SOURCES}
                         http_parser
                         spi_flash
                         mbedtls
+                        nvs_flash
                         console
                         efuse
                         bt

@@ -214,6 +214,32 @@ std::string WebsocketProtocol::GetHelloMessage() {
     cJSON_AddNumberToObject(root, "version", version_);
     AddClientCapabilities(root);
     cJSON_AddStringToObject(root, "transport", "websocket");
+#if CONFIG_MOMO_DEVICE_AUTH
+    cJSON* device = cJSON_CreateObject();
+    cJSON_AddStringToObject(device, "kind", "speaker");
+    cJSON_AddStringToObject(device, "model", "AiPi Life");
+    cJSON* display = cJSON_CreateObject();
+    cJSON_AddNumberToObject(display, "w", 128);
+    cJSON_AddNumberToObject(display, "h", 128);
+    cJSON_AddStringToObject(display, "shape", "square");
+    cJSON_AddItemToObject(device, "display", display);
+    cJSON* inputs = cJSON_CreateArray();
+    cJSON_AddItemToArray(inputs, cJSON_CreateString("mic"));
+    cJSON_AddItemToArray(inputs, cJSON_CreateString("buttons"));
+    cJSON_AddItemToObject(device, "inputs", inputs);
+    cJSON* outputs = cJSON_CreateArray();
+    cJSON_AddItemToArray(outputs, cJSON_CreateString("speaker"));
+    cJSON_AddItemToArray(outputs, cJSON_CreateString("screen"));
+    cJSON_AddItemToObject(device, "outputs", outputs);
+    cJSON* connectivity = cJSON_CreateArray();
+    cJSON_AddItemToArray(connectivity, cJSON_CreateString("wifi"));
+    cJSON_AddItemToObject(device, "connectivity", connectivity);
+    cJSON* features = cJSON_CreateObject();
+    cJSON_AddBoolToObject(features, "mcp", true);
+    cJSON_AddBoolToObject(features, "cards", true);
+    cJSON_AddItemToObject(device, "features", features);
+    cJSON_AddItemToObject(root, "device", device);
+#endif
     cJSON* audio_params = cJSON_CreateObject();
     cJSON_AddStringToObject(audio_params, "format", "opus");
     cJSON_AddNumberToObject(audio_params, "sample_rate", 16000);

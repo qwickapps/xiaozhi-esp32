@@ -65,6 +65,10 @@ private:
     bool IsNewVersionAvailable(const std::string& currentVersion, const std::string& newVersion);
     std::string GetActivationPayload();
     std::unique_ptr<Http> SetupHttp();
+#if CONFIG_MOMO_DEVICE_AUTH
+    bool TryEnroll(const std::string& body);
+    bool enrollment_attempted_ = false;
+#endif
 };
 
 #endif // _OTA_H
