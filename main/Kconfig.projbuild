@@ -2,9 +2,25 @@ menu "Xiaozhi Assistant"
 
 config OTA_URL
     string "Default OTA URL"
+    default "https://momo-voice.qwickapps.com/xiaozhi/ota/" if MOMO_DEVICE_AUTH
     default "https://api.tenclass.net/xiaozhi/ota/"
     help
         The application will access this URL to check for new firmwares and server address.
+
+config MOMO_DEVICE_AUTH
+    bool
+    default y if BOARD_TYPE_XORIGIN_AIPI_LITE
+    help
+        Enable Momo device-key enrollment and signed OTA requests for the
+        xorigin AiPi-Lite. Other boards keep the upstream OTA behavior.
+
+config MOMO_ENROLL_OTA_URL
+    string "Momo home-LAN OTA enrollment URL"
+    depends on MOMO_DEVICE_AUTH
+    default "http://192.168.86.56:8003/xiaozhi/ota/"
+    help
+        A private-IP LAN endpoint used once to receive this device's Momo key.
+        It must never be changed to a public endpoint.
 
 choice
     prompt "Flash Assets"

@@ -4,6 +4,7 @@
 #include "protocols/protocol.h"
 #include "settings.h"
 #include "system_info.h"
+#include "momo_device_key.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -26,10 +27,60 @@
 #include <charconv>
 #include <cstring>
 #include <expected>
+#include <ctime>
 #include <system_error>
 #include <vector>
 
 #define TAG "Ota"
+
+#if CONFIG_MOMO_DEVICE_AUTH
+namespace {
+
+bool IsPrivateIpUrl(const std::string& url) {
+    http_parser_url parsed{};
+    if (http_parser_parse_url(url.c_str(), url.size(), 0, &parsed) != 0 ||
+        !(parsed.field_set & (1 << UF_HOST))) {
+        return false;
+    }
+    const auto& host = parsed.field_data[UF_HOST];
+    int octets[4]{};
+    const std::string value = url.substr(host.off, host.len);
+    char trailing = '\0';
+    if (sscanf(value.c_str(), "%d.%d.%d.%d%c", &octets[0], &octets[1], &octets[2], &octets[3], &trailing) != 4) {
+        return false;
+    }
+    for (const int octet : octets) {
+        if (octet < 0 || octet > 255) {
+            return false;
+        }
+    }
+    return octets[0] == 10 ||
+           (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) ||
+           (octets[0] == 192 && octets[1] == 168);
+}
+
+void AddMomoSignature(Http& http, const std::string& mac, const std::string& client_id) {
+    char ts[24]{};
+    char nonce[MOMO_NONCE_HEX_LEN + 1]{};
+    char sig[MOMO_SIG_HEX_LEN + 1]{};
+    if (momo_key_sign(mac.c_str(), client_id.c_str(), ts, nonce, sig) == ESP_OK) {
+        http.SetHeader("X-Momo-Ts", ts);
+        http.SetHeader("X-Momo-Nonce", nonce);
+        http.SetHeader("X-Momo-Sig", sig);
+    }
+}
+
+void UpdateMomoClockFromResponse(const std::string& response) {
+    cJSON* root = cJSON_ParseWithLength(response.data(), response.size());
+    cJSON* server_time = cJSON_IsObject(root) ? cJSON_GetObjectItem(root, "server_time") : nullptr;
+    if (cJSON_IsNumber(server_time)) {
+        momo_key_set_server_time_ms(static_cast<int64_t>(server_time->valuedouble));
+    }
+    cJSON_Delete(root);
+}
+
+}  // namespace
+#endif
 
 bool Ota::IsValidUrl(std::string_view url) {
     if (url.empty()) {
@@ -108,6 +159,9 @@ std::unique_ptr<Http> Ota::SetupHttp() {
     http->SetHeader("Activation-Version", has_serial_number_ ? "2" : "1");
     http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
     http->SetHeader("Client-Id", board.GetUuid());
+#if CONFIG_MOMO_DEVICE_AUTH
+    AddMomoSignature(*http, SystemInfo::GetMacAddress(), board.GetUuid());
+#endif
     if (has_serial_number_) {
         http->SetHeader("Serial-Number", serial_number_.c_str());
         ESP_LOGI(TAG, "Setup HTTP, User-Agent: %s, Serial-Number: %s", user_agent.c_str(), serial_number_.c_str());
@@ -118,6 +172,48 @@ std::unique_ptr<Http> Ota::SetupHttp() {
 
     return http;
 }
+
+#if CONFIG_MOMO_DEVICE_AUTH
+bool Ota::TryEnroll(const std::string& body) {
+    const std::string url = CONFIG_MOMO_ENROLL_OTA_URL;
+    if (!IsValidUrl(url) || !IsPrivateIpUrl(url)) {
+        ESP_LOGE(TAG, "Momo enrollment URL must use a private IPv4 host");
+        return false;
+    }
+
+    auto http = SetupHttp();
+    http->SetHeader("X-Momo-Enroll", "1");
+    http->SetContent(body);
+    if (auto opened = http->Open("POST", url); !opened) {
+        ESP_LOGW(TAG, "Momo key enrollment connection failed: %s", opened.error().ToString().c_str());
+        return false;
+    }
+    auto status = http->GetStatusCode();
+    std::string response = http->ReadAll();
+    http->Close();
+    if (!status || *status != 200) {
+        ESP_LOGW(TAG, "Momo key enrollment returned HTTP %d", status ? *status : 0);
+        std::fill(response.begin(), response.end(), '\0');
+        return false;
+    }
+
+    cJSON* root = cJSON_ParseWithLength(response.data(), response.size());
+    cJSON* momo = cJSON_IsObject(root) ? cJSON_GetObjectItem(root, "momo") : nullptr;
+    cJSON* secret = cJSON_IsObject(momo) ? cJSON_GetObjectItem(momo, "device_secret") : nullptr;
+    cJSON* generation = cJSON_IsObject(momo) ? cJSON_GetObjectItem(momo, "key_gen") : nullptr;
+    const bool valid = cJSON_IsString(secret) && cJSON_IsNumber(generation) &&
+                       generation->valueint >= 0 && generation->valueint <= 255 &&
+                       momo_key_store_hex(secret->valuestring, static_cast<uint8_t>(generation->valueint)) == ESP_OK;
+    cJSON_Delete(root);
+    std::fill(response.begin(), response.end(), '\0');
+    if (valid) {
+        ESP_LOGI(TAG, "Momo device key enrolled");
+    } else {
+        ESP_LOGW(TAG, "Momo device key enrollment was not accepted");
+    }
+    return valid;
+}
+#endif
 
 // Device-facing OTA contract: docs/ota.md.
 NetworkResult<> Ota::CheckVersion() {
@@ -133,8 +229,6 @@ NetworkResult<> Ota::CheckVersion() {
         ESP_LOGE(TAG, "Check version URL is not properly set");
         return std::unexpected(NetworkError::InvalidArgument());
     }
-
-    auto http = SetupHttp();
 
     std::string data = board.GetSystemInfoJson();
     const auto root_start = data.find_first_not_of(" \r\n\t");
@@ -156,7 +250,15 @@ NetworkResult<> Ota::CheckVersion() {
                                   "\"protocol\":" + encoded.get());
     }
     std::string method = data.length() > 0 ? "POST" : "GET";
-    http->SetContent(std::move(data));
+#if CONFIG_MOMO_DEVICE_AUTH
+    if (!enrollment_attempted_ && !momo_key_present(nullptr)) {
+        enrollment_attempted_ = true;
+        TryEnroll(data);
+    }
+#endif
+
+    auto http = SetupHttp();
+    http->SetContent(data);
 
     if (auto opened = http->Open(method, url); !opened) {
         ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
@@ -168,8 +270,27 @@ NetworkResult<> Ota::CheckVersion() {
         ESP_LOGE(TAG, "Failed to read HTTP status: %s", status_code.error().ToString().c_str());
         return std::unexpected(status_code.error());
     }
+#if CONFIG_MOMO_DEVICE_AUTH
+    if (*status_code == 401 && momo_key_present(nullptr)) {
+        std::string denial = http->ReadAll();
+        http->Close();
+        UpdateMomoClockFromResponse(denial);
+        std::fill(denial.begin(), denial.end(), '\0');
+        http = SetupHttp();
+        http->SetContent(data);
+        if (auto retried = http->Open(method, url); !retried) {
+            ESP_LOGE(TAG, "Failed to retry signed OTA request: %s", retried.error().ToString().c_str());
+            return retried;
+        }
+        status_code = http->GetStatusCode();
+        if (!status_code) {
+            return std::unexpected(status_code.error());
+        }
+    }
+#endif
     if (*status_code != 200) {
         ESP_LOGE(TAG, "Failed to check version, status code: %d", *status_code);
+        http->Close();
         return std::unexpected(NetworkError::HttpFailed(*status_code));
     }
 
